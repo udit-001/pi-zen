@@ -1,8 +1,8 @@
 {
 	"$schema": "./free-models.schema.json",
-	"generatedAt": "2026-12-05T00:31:31.530Z",
+	"generatedAt": "2026-12-05T15:04:28.622Z",
 	"source": "https://opencode.ai/docs/zen",
-	"count": 11,
+	"count": 12,
 	"defaultModel": "big-pickle",
 	"opencodeVersion": "2.4.5",
 	"models": [
@@ -50,6 +50,35 @@
 				"supportsUsageInStreaming": false,
 				"requiresReasoningContentOnAssistantMessages": true
 			}
+		},
+		{
+			"id": "tinsel-alpha-free",
+			"name": "Tinsel Alpha Free",
+			"api": "openai-responses",
+			"endpoint": "https://opencode.ai/inference/openai/v1/responses",
+			"reasoning": true,
+			"thinkingLevelMap": {
+				"off": null,
+				"minimal": null,
+				"low": null,
+				"medium": null,
+				"high": null,
+				"xhigh": null,
+				"max": "max"
+			},
+			"input": [
+				"text",
+				"image"
+			],
+			"cost": {
+				"input": 0,
+				"output": 0,
+				"cacheRead": 0,
+				"cacheWrite": 0
+			},
+			"contextWindow": 1048576,
+			"maxTokens": 524288,
+			"compat": {}
 		},
 		{
 			"id": "seaglass-alpha-free",
