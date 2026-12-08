@@ -1,6 +1,6 @@
 {
 	"$schema": "./free-models.schema.json",
-	"generatedAt": "2026-12-08T09:31:12.247Z",
+	"generatedAt": "2026-12-08T22:57:49.923Z",
 	"source": "https://opencode.ai/docs/zen",
 	"count": 12,
 	"defaultModel": "big-pickle",
@@ -52,18 +52,18 @@
 			}
 		},
 		{
-			"id": "tinsel-alpha-free",
-			"name": "Tinsel Alpha Free",
+			"id": "muse-ember-1.1-free",
+			"name": "Muse Ember 1.1 Free",
 			"api": "openai-responses",
 			"endpoint": "https://opencode.ai/inference/openai/v1/responses",
 			"reasoning": true,
 			"thinkingLevelMap": {
 				"off": null,
-				"minimal": null,
-				"low": null,
-				"medium": null,
-				"high": null,
-				"xhigh": null,
+				"minimal": "minimal",
+				"low": "low",
+				"medium": "medium",
+				"high": "high",
+				"xhigh": "xhigh",
 				"max": "max"
 			},
 			"input": [
@@ -77,7 +77,7 @@
 				"cacheWrite": 0
 			},
 			"contextWindow": 1048576,
-			"maxTokens": 524288,
+			"maxTokens": 270000,
 			"compat": {}
 		},
 		{
