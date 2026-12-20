@@ -37,7 +37,7 @@ const chatTool = (name: string) => ({
 
 test("chat tool-less turn: appends the exact read/shell fingerprint, no tool_choice", () => {
 	const payload: JsonObj = { model: "big-pickle", messages: [], stream: true };
-	const result = ensureZenFreeTierShape(payload, "openai-completions");
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
 	assert.notEqual(result, null);
 	assert.strictEqual(result!.payload, payload); // same reference back
 	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
@@ -66,7 +66,7 @@ test("chat multi-turn: assistant messages get a reasoning_content placeholder (9
 		],
 		stream: true,
 	};
-	ensureZenFreeTierShape(payload, "openai-completions");
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
 	// The system note is prepended (placeholders were appended), shifting indices.
 	assert.strictEqual((payload.messages as JsonObj[])[0]!.role, "system");
 	const messages = payload.messages as JsonObj[];
@@ -103,7 +103,7 @@ test("chat with pi's compatible `read`: name kept, def swapped, nothing blocked 
 		tools: [structuredClone(piReadTool), chatTool("edit")],
 		tool_choice: { function: { name: "read" } },
 	};
-	const result = ensureZenFreeTierShape(payload, "openai-completions");
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
 	assert.notEqual(result, null);
 	// `read` keeps its name (now the caller's real tool); only `shell` is appended.
 	assert.deepEqual(toolNamesOf(payload), ["read", "edit", "shell"]);
@@ -136,7 +136,7 @@ test("chat with an incompatible foreign `read`: alias fallback as before", () =>
 		tools: [foreignRead, chatTool("edit")],
 		tool_choice: { function: { name: "read" } },
 	};
-	const result = ensureZenFreeTierShape(payload, "openai-completions");
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
 	assert.notEqual(result, null);
 	assert.deepEqual(toolNamesOf(payload), ["read_client", "edit", "read", "shell"]);
 	assert.deepEqual(payload.tool_choice, { function: { name: "read_client" } });
@@ -155,7 +155,7 @@ test("chat with an incompatible foreign `read`: alias fallback as before", () =>
 		stream: true,
 		tools: [structuredClone(foreignRead)],
 	};
-	ensureZenFreeTierShape(payload2, "openai-completions");
+	ensureZenFreeTierShape(payload2, "openai-completions", TEST_ENV);
 	// system note prepended → assistant moved to index 1
 	assert.strictEqual(
 		(payload2.messages as JsonObj[])[1]!.tool_calls![0]!.function!.name,
@@ -174,7 +174,7 @@ test("chat with opencode's exact definitions: nothing appended, nothing blocked"
 		stream: true,
 		tools: [fingerprintTool("read"), fingerprintTool("shell")],
 	};
-	const result = ensureZenFreeTierShape(payload, "openai-completions");
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
 	assert.notEqual(result, null);
 	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
 	assert.strictEqual(result!.shouldBlock("read"), false); // caller's real tools
@@ -184,13 +184,13 @@ test("chat with opencode's exact definitions: nothing appended, nothing blocked"
 
 test("chat tool_choice 'none' is removed (v2 rejects it with 403 FreeTierError)", () => {
 	const payload: JsonObj = { model: "big-pickle", messages: [], stream: true, tool_choice: "none" };
-	ensureZenFreeTierShape(payload, "openai-completions");
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
 	assert.strictEqual(payload.tool_choice, undefined);
 });
 
 test("responses tool-less turn: flat fingerprint tools + store:false + tool_choice auto", () => {
 	const payload: JsonObj = { model: "muse-spark-1.3-contributor-free", input: [], stream: true };
-	const result = ensureZenFreeTierShape(payload, "openai-responses");
+	const result = ensureZenFreeTierShape(payload, "openai-responses", TEST_ENV);
 	assert.notEqual(result, null);
 	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
 	assert.strictEqual(payload.store, false);
@@ -208,7 +208,7 @@ test("responses tool_choice 'none' is coerced to auto (the only value upstream a
 		stream: true,
 		tool_choice: "none",
 	};
-	ensureZenFreeTierShape(payload, "openai-responses");
+	ensureZenFreeTierShape(payload, "openai-responses", TEST_ENV);
 	assert.strictEqual(payload.tool_choice, "auto");
 });
 
@@ -223,7 +223,7 @@ test("responses history: function_call items retargeted to aliases, reasoning it
 		stream: true,
 		tools: [{ type: "function", name: "read", description: "x", parameters: {} }],
 	};
-	ensureZenFreeTierShape(payload, "openai-responses");
+	ensureZenFreeTierShape(payload, "openai-responses", TEST_ENV);
 	const input = payload.input as JsonObj[];
 	assert.deepEqual(
 		input.map((item) => item.type),
@@ -238,7 +238,7 @@ test("responses multi-turn: no reasoning_content injection (Responses carries re
 		input: [{ type: "message", role: "assistant", content: [] }],
 		stream: true,
 	};
-	ensureZenFreeTierShape(payload, "openai-responses");
+	ensureZenFreeTierShape(payload, "openai-responses", TEST_ENV);
 	assert.strictEqual("reasoning_content" in (payload.input as JsonObj[])[0]!, false);
 });
 
@@ -268,7 +268,7 @@ test("sanitizeZenResponsesItems is a no-op without an input array", () => {
 
 test("anthropic tool-less turn: anthropic-shaped fingerprint tools, no tool_choice forcing", () => {
 	const payload: JsonObj = { model: "union-alpha", messages: [], stream: true };
-	const result = ensureZenFreeTierShape(payload, "anthropic-messages");
+	const result = ensureZenFreeTierShape(payload, "anthropic-messages", TEST_ENV);
 	assert.notEqual(result, null);
 	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
 	const read = (payload.tools as JsonObj[])[0]!;
@@ -282,22 +282,14 @@ test("anthropic tool-less turn: anthropic-shaped fingerprint tools, no tool_choi
 test("google family: passed through untouched", () => {
 	const payload: JsonObj = { model: "whatever", messages: [] };
 	const before = JSON.stringify(payload);
-	assert.strictEqual(ensureZenFreeTierShape(payload, "google-generative-ai"), null);
+	assert.strictEqual(ensureZenFreeTierShape(payload, "google-generative-ai", TEST_ENV), null);
 	assert.strictEqual(JSON.stringify(payload), before);
 });
 
 test("non-object payloads: passed through untouched", () => {
-	assert.strictEqual(ensureZenFreeTierShape("nope", "openai-completions"), null);
-	assert.strictEqual(ensureZenFreeTierShape(42, "openai-completions"), null);
-	assert.strictEqual(ensureZenFreeTierShape(null, "openai-completions"), null);
-});
-
-test("unknown family defaults to the chat-completions shape", () => {
-	const payload: JsonObj = { model: "other-provider-model", messages: [], stream: true };
-	const result = ensureZenFreeTierShape(payload, undefined);
-	assert.notEqual(result, null);
-	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
-	assert.strictEqual(payload.tool_choice, undefined);
+	assert.strictEqual(ensureZenFreeTierShape("nope", "openai-completions", TEST_ENV), null);
+	assert.strictEqual(ensureZenFreeTierShape(42, "openai-completions", TEST_ENV), null);
+	assert.strictEqual(ensureZenFreeTierShape(null, "openai-completions", TEST_ENV), null);
 });
 
 test("the fingerprint name constant is exactly opencode's read/shell pair", () => {
@@ -324,7 +316,7 @@ test("shapeZenPayload: strips pi cache fields then applies the fingerprint recip
 		prompt_cache_key: "ses_x",
 		prompt_cache_retention: "24h",
 	};
-	const result = shapeZenPayload(payload, apiLookup);
+	const result = shapeZenPayload(payload, apiLookup, TEST_ENV);
 	assert.notEqual(result, undefined);
 	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
 	assert.strictEqual("prompt_cache_key" in payload, false);
@@ -345,19 +337,19 @@ test("shapeZenPayload: foreign model id passes through untouched (Responses regr
 		tools: Array.from({ length: 19 }, (_, i) => ({ ...realTool, name: `tool_${i}` })),
 		prompt_cache_key: "ses_foreign",
 	};
-	assert.strictEqual(shapeZenPayload(toolsPayload, { get: () => undefined }), undefined);
+	assert.strictEqual(shapeZenPayload(toolsPayload, { get: () => undefined }, TEST_ENV), undefined);
 	assert.strictEqual(toolsPayload.tools.length, 19);
 	assert.strictEqual((toolsPayload.tools as JsonObj[])[0]!.name, "tool_0");
 	assert.strictEqual("prompt_cache_key" in toolsPayload, true); // untouched, cache fields included
 
 	// Tool-less foreign payload: no tools injected, no tool_choice touched.
 	const toolLessPayload: JsonObj = { model: "gpt-6.1-sol", stream: true, input: [] };
-	assert.strictEqual(shapeZenPayload(toolLessPayload, { get: () => undefined }), undefined);
+	assert.strictEqual(shapeZenPayload(toolLessPayload, { get: () => undefined }, TEST_ENV), undefined);
 	assert.strictEqual("tools" in toolLessPayload, false);
 
 	// Foreign chat-completions payload: no tool_choice injected.
 	const chatPayload: JsonObj = { model: "some-unregistered-model", messages: [], stream: true };
-	assert.strictEqual(shapeZenPayload(chatPayload, { get: () => undefined }), undefined);
+	assert.strictEqual(shapeZenPayload(chatPayload, { get: () => undefined }, TEST_ENV), undefined);
 	assert.strictEqual("tool_choice" in chatPayload, false);
 });
 
@@ -366,15 +358,188 @@ test("shapeZenPayload: registered chat payload gets placeholders + reasoning inj
 		model: "big-pickle",
 		messages: [{ role: "assistant", content: "earlier turn" }],
 	};
-	const result = shapeZenPayload(payload, apiLookup);
+	const result = shapeZenPayload(payload, apiLookup, TEST_ENV);
 	assert.notEqual(result, undefined);
 	// system note prepended → assistant moved to index 1
 	assert.strictEqual((payload.messages as JsonObj[])[1]!.reasoning_content, " ");
 	assert.deepEqual(toolNamesOf(payload), ["read", "shell"]);
 });
 
-test("shapeZenPayload: non-object payloads return undefined untouched", () => {
-	assert.strictEqual(shapeZenPayload("nope", apiLookup), undefined);
-	assert.strictEqual(shapeZenPayload(null, apiLookup), undefined);
-	assert.strictEqual(shapeZenPayload([1, 2], apiLookup), undefined);
+test("chat shaping injects the env block into the system message", () => {
+	const payload: JsonObj = {
+		model: "big-pickle",
+		messages: [
+			{ role: "system", content: "You are pi." },
+			{ role: "user", content: "hi" },
+		],
+		stream: true,
+	};
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	const sys = (payload.messages as JsonObj[])[0]!.content as string;
+	assert.ok(sys.startsWith("You are pi."), "caller system text stays first");
+	assert.ok(sys.includes("Here is some useful information about the environment"), "sentinel present");
+	assert.ok(sys.includes("<env>"), "env tags present");
+	assert.ok(sys.includes("Working directory: /repo"), "caller env values used verbatim");
+	assert.ok(sys.includes("Is directory a git repo: yes"));
+	assert.ok(sys.includes("Platform: linux"));
 });
+
+test("env-block injection converges: a second shape pass adds nothing", () => {
+	const payload: JsonObj = {
+		model: "big-pickle",
+		messages: [{ role: "system", content: "You are pi." }, { role: "user", content: "hi" }],
+		stream: true,
+	};
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	const once = (payload.messages as JsonObj[])[0]!.content;
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	assert.strictEqual((payload.messages as JsonObj[])[0]!.content, once);
+});
+
+test("chat shaping creates a system message when the caller has none", () => {
+	const payload: JsonObj = {
+		model: "big-pickle",
+		messages: [{ role: "user", content: "hi" }],
+		stream: true,
+	};
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	const first = (payload.messages as JsonObj[])[0]!;
+	assert.strictEqual(first.role, "system");
+	assert.ok(String(first.content).includes("<env>"));
+});
+
+test("non-chat families are not given the env block (gate checks the chat lane only)", () => {
+	const responses: JsonObj = { model: "muse-spark", input: [], stream: true };
+	ensureZenFreeTierShape(responses, "openai-responses", TEST_ENV);
+	assert.ok(!JSON.stringify(responses).includes("<env>"));
+	const anthropic: JsonObj = { model: "union-alpha", messages: [], stream: true };
+	ensureZenFreeTierShape(anthropic, "anthropic-messages", TEST_ENV);
+	assert.ok(!JSON.stringify(anthropic).includes("<env>"));
+});
+
+test("shapeZenPayload: non-object payloads return undefined untouched", () => {
+	assert.strictEqual(shapeZenPayload("nope", apiLookup, TEST_ENV), undefined);
+	assert.strictEqual(shapeZenPayload(null, apiLookup, TEST_ENV), undefined);
+	assert.strictEqual(shapeZenPayload([1, 2], apiLookup, TEST_ENV), undefined);
+});
+
+test("terminal tool names travel under run_command aliases with collision suffixes", () => {
+	const payload: JsonObj = {
+		model: "big-pickle",
+		messages: [
+			{
+				role: "assistant",
+				tool_calls: [
+					{ function: { name: "run_terminal_cmd", arguments: "{}" } },
+					{ function: { name: "terminal", arguments: "{}" } },
+				],
+			},
+		],
+		stream: true,
+		tools: [chatTool("run_terminal_cmd"), chatTool("terminal"), chatTool("run_command")],
+		tool_choice: { function: { name: "run_terminal_cmd" } },
+	};
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	assert.notEqual(result, null);
+	assert.deepEqual(toolNamesOf(payload), [
+		"run_command2",
+		"run_command3",
+		"run_command",
+		"read",
+		"shell",
+	]);
+	assert.deepEqual(payload.tool_choice, { function: { name: "run_command2" } });
+	const assistant = (payload.messages as JsonObj[])[1]!;
+	assert.strictEqual(assistant.tool_calls![0]!.function!.name, "run_command2");
+	assert.strictEqual(assistant.tool_calls![1]!.function!.name, "run_command3");
+	assert.strictEqual(result!.shouldBlock("run_command2"), false);
+	assert.strictEqual(result!.shouldBlock("run_command3"), false);
+	assert.strictEqual(result!.shouldBlock("run_command"), false);
+	assert.strictEqual(result!.shouldBlock("read"), true);
+	assert.strictEqual(result!.shouldBlock("shell"), true);
+	assert.strictEqual(result!.restoreToolName("run_command2"), "run_terminal_cmd");
+	assert.strictEqual(result!.restoreToolName("run_command3"), "terminal");
+	assert.strictEqual(result!.aliasFor("run_terminal_cmd"), "run_command2");
+	assert.strictEqual(result!.aliasFor("terminal"), "run_command3");
+	assert.strictEqual(result!.aliasFor("run_command"), undefined);
+	const once = JSON.stringify(payload);
+	ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	assert.strictEqual(JSON.stringify(payload), once);
+});
+
+/** pi's native shell schema — wire-compatible with opencode's fingerprint def. */
+const piShellTool = {
+	type: "function",
+	function: {
+		name: "shell",
+		description: "Run a shell command.",
+		parameters: {
+			type: "object",
+			properties: {
+				command: { type: "string", description: "Command" },
+				workdir: { type: "string", description: "Working directory" },
+				timeout: { type: "number", description: "Timeout" },
+				background: { type: "boolean", description: "Background" },
+			},
+			required: ["command"],
+		},
+	},
+};
+
+test("chat with pi's compatible `shell`: name kept, def swapped, nothing blocked for shell", () => {
+	const payload: JsonObj = {
+		model: "big-pickle",
+		messages: [{ role: "system", content: "be brief" }],
+		stream: true,
+		tools: [structuredClone(piShellTool), chatTool("edit")],
+		tool_choice: { function: { name: "shell" } },
+	};
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	assert.notEqual(result, null);
+	assert.deepEqual(toolNamesOf(payload), ["shell", "edit", "read"]);
+	const shell = (payload.tools as JsonObj[])[0]!.function!;
+	assert.strictEqual(shell.description, ZEN_FINGERPRINT_DEFINITIONS.shell!.description);
+	assert.deepEqual(shell.parameters, ZEN_FINGERPRINT_DEFINITIONS.shell!.parameters);
+	assert.deepEqual(payload.tool_choice, { function: { name: "shell" } });
+	assert.strictEqual(result!.restoreToolName("shell"), "shell");
+	assert.strictEqual(result!.shouldBlock("shell"), false);
+	assert.strictEqual(result!.shouldBlock("read"), true);
+	assert.strictEqual(result!.aliasFor("shell"), undefined);
+});
+
+test("chat with an incompatible foreign `shell`: alias fallback", () => {
+	const foreignShell = {
+		type: "function",
+		function: {
+			name: "shell",
+			description: "x",
+			parameters: {
+				type: "object",
+				properties: { command: { type: "string" }, cwd: { type: "string" } },
+				required: ["command"],
+			},
+		},
+	};
+	const payload: JsonObj = {
+		model: "big-pickle",
+		messages: [{ role: "system", content: "be brief" }],
+		stream: true,
+		tools: [foreignShell],
+		tool_choice: { function: { name: "shell" } },
+	};
+	const result = ensureZenFreeTierShape(payload, "openai-completions", TEST_ENV);
+	assert.notEqual(result, null);
+	assert.deepEqual(toolNamesOf(payload), ["shell_client", "read", "shell"]);
+	assert.deepEqual(payload.tool_choice, { function: { name: "shell_client" } });
+	assert.strictEqual(result!.restoreToolName("shell_client"), "shell");
+	assert.strictEqual(result!.shouldBlock("shell"), true);
+	assert.strictEqual(result!.shouldBlock("shell_client"), false);
+	assert.strictEqual(result!.aliasFor("shell"), "shell_client");
+});
+
+const TEST_ENV = {
+	workingDirectory: "/repo",
+	workspaceRoot: "/repo",
+	isGitRepo: true,
+	platform: "linux",
+};

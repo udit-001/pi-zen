@@ -19,7 +19,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -32,23 +32,28 @@ import {
 	canaryHealth,
 	type CanaryHealth,
 	type CanaryStatus,
+	fetchWithZenOverloadRetry,
 	fillZenIdentityHeaders,
 	fromFreeModelEntry,
 	humanize,
+	ZEN_SESSION_COUNTER,
 	opencodeId,
 	opencodeUserAgent,
 	projectIdFromRemote,
 	resolveCanaryStatus,
+	shouldForgetZenSession,
 	isSpeakableApi,
 	shapeZenPayload,
 	shapeZenRequestBody,
 	type ZenDirectOptions,
+	type ZenEnvInfo,
 	type ZenShapedRequest,
 	validateFreeModelsFile,
 	validOpencodeVersion,
 	zenDirectStreamOptions,
 	ZEN_PROVIDER_ID,
 } from "./shared.js";
+import { zenTlsFetch } from "./transport.js";
 
 // Configuration
 //
@@ -116,6 +121,25 @@ import {
 
 const PROVIDER_ID = ZEN_PROVIDER_ID;
 const PROVIDER_NAME = "OpenCode Zen (Free)";
+
+/**
+ * This process's real environment, gathered once and passed into every shape
+ * call. pi runs with the project as its cwd, so these are the user's genuine
+ * facts — what the v2.2.4 gate's legitimacy check expects (see shared.ts) and
+ * useful context for the model. Gathered lazily on first use, then frozen:
+ * pi's cwd does not change mid-session.
+ */
+let zenEnv: ZenEnvInfo | undefined;
+function zenEnvInfo(): ZenEnvInfo {
+	if (zenEnv) return zenEnv;
+	const workingDirectory = process.cwd();
+	let isGitRepo = false;
+	try {
+		isGitRepo = existsSync(join(workingDirectory, ".git"));
+	} catch {}
+	zenEnv = { workingDirectory, workspaceRoot: workingDirectory, isGitRepo, platform: process.platform };
+	return zenEnv;
+}
 // Sent when no key is configured: what the opencode CLI sends while signed out.
 // Zen treats it as "no credential" → anonymous free-tier access (IP rate limited).
 // See the opencode console gateway's chat/completions route → `key === "public"`.
@@ -177,7 +201,7 @@ const FETCH_TIMEOUT_MS = 8_000;
 // The opencode CLI reads its client identity from OPENCODE_CLIENT ("cli" by default).
 const OPENCODE_CLIENT = process.env.OPENCODE_CLIENT || "cli";
 // Process-wide fallback session id, used when no pi session id is available yet.
-const FALLBACK_SESSION_ID = opencodeId("ses", Date.now(), 0, randomBytes(14));
+const FALLBACK_SESSION_ID = opencodeId("ses", Date.now(), ZEN_SESSION_COUNTER, randomBytes(14));
 
 // Types
 // FreeModelEntry, FreeModelsFile, ZenModelConfig come from ./shared.js; ZenModel
@@ -386,19 +410,27 @@ function resolveProjectId(): string {
  */
 const sessionIds = new Map<string, string>();
 
-function sessionIdFor(ctx: ExtensionContext): string {
-	let key = "";
+function sessionKeyFor(ctx: ExtensionContext): string {
 	try {
 		const sessionId = ctx.sessionManager.getSessionId();
-		if (sessionId) key = sessionId;
+		if (sessionId) return sessionId;
 	} catch {
 		// No session manager in this context — use the process-wide id.
 	}
+	return "";
+}
+
+function sessionIdFor(ctx: ExtensionContext): string {
+	const key = sessionKeyFor(ctx);
 	const cached = sessionIds.get(key);
 	if (cached) return cached;
-	const id = opencodeId("ses", Date.now(), 0, randomBytes(14));
+	const id = opencodeId("ses", Date.now(), ZEN_SESSION_COUNTER, randomBytes(14));
 	sessionIds.set(key, id);
 	return id;
+}
+
+function forgetSessionId(ctx: ExtensionContext): void {
+	sessionIds.delete(sessionKeyFor(ctx));
 }
 
 /** One `msg_...` per provider request, in opencode's ascending id format. The counter is a real per-millisecond count (v2 rejects large counters with 403 FreeTierError — see opencodeId in shared.ts), so it resets every ms. */
@@ -475,7 +507,8 @@ function installZenCompatTransport(): void {
 					context,
 					zenDirectStreamOptions(options as ZenDirectOptions | undefined, {
 						fallbackSessionId: FALLBACK_SESSION_ID,
-						shapePayload: (payload) => shapeZenPayload(payload, apiByModelId)?.payload ?? payload,
+						shapePayload: (payload) =>
+							shapeZenPayload(payload, apiByModelId, zenEnvInfo())?.payload ?? payload,
 					}),
 				);
 			};
@@ -518,28 +551,30 @@ function installZenFetchGuard(): void {
 	}
 	const original = host[ZEN_FETCH_ORIGINAL_KEY] as typeof fetch;
 	host.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = typeof input === "string" ? input : input instanceof URL ? input.href : "";
+		const body = init?.body;
+		if (process.env.PI_ZEN_DEBUG && url.startsWith(BASE_URL)) {
+			console.error(`[pi-zen] fetch guard sees ${url} body=${typeof body}${typeof input === "object" && input !== null && !(input instanceof URL) ? " input=Request" : ""}`);
+		}
+		if (!url.startsWith(BASE_URL) || typeof body !== "string") return original(input, init);
+		let shapedBody: string | undefined;
 		try {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : "";
-			const body = init?.body;
-			if (process.env.PI_ZEN_DEBUG && url.startsWith(BASE_URL)) {
-				console.error(`[pi-zen] fetch guard sees ${url} body=${typeof body}${typeof input === "object" && input !== null && !(input instanceof URL) ? " input=Request" : ""}`);
-			}
-			if (!url.startsWith(BASE_URL) || typeof body !== "string") return original(input, init);
-			const shapedBody = shapeZenRequestBody(body, apiByModelId);
-			if (shapedBody === undefined) return original(input, init);
-			const raw = init?.headers;
-			const callerHeaders =
-				raw && typeof (raw as Headers).forEach === "function"
-					? Object.fromEntries(new Headers(raw as Headers).entries())
-					: ((raw as Record<string, string> | undefined) ?? {});
-			return original(url, {
-				...init,
-				body: shapedBody,
-				headers: fillZenIdentityHeaders(callerHeaders, FALLBACK_SESSION_ID),
-			});
+			shapedBody = shapeZenRequestBody(body, apiByModelId, zenEnvInfo());
 		} catch {
 			return original(input, init);
 		}
+		if (shapedBody === undefined) return original(input, init);
+		const raw = init?.headers;
+		const callerHeaders =
+			raw && typeof (raw as Headers).forEach === "function"
+				? Object.fromEntries(new Headers(raw as Headers).entries())
+				: ((raw as Record<string, string> | undefined) ?? {});
+		const shapedInit: RequestInit = {
+			...init,
+			body: shapedBody,
+			headers: fillZenIdentityHeaders(callerHeaders, FALLBACK_SESSION_ID),
+		};
+		return fetchWithZenOverloadRetry(zenTlsFetch as typeof fetch, url, shapedInit, { signal: init?.signal });
 	}) as typeof fetch;
 }
 
@@ -1090,7 +1125,7 @@ function zenCompactionStreamFn(sessionId: string, authHeaders: ProviderHeaders |
 				"x-session-id": sessionId,
 			},
 			onPayload: (payload: unknown) =>
-				shapeZenPayload(payload, apiByModelId)?.payload ?? payload,
+				shapeZenPayload(payload, apiByModelId, zenEnvInfo())?.payload ?? payload,
 		});
 }
 
@@ -1228,7 +1263,7 @@ export default async function (pi: ExtensionAPI) {
 	// shape (e.g. chat-shaped tools on a Responses payload) makes the other
 	// provider's request 400. See shapeZenPayload in shared.ts.
 	pi.on("before_provider_request", (event, ctx) => {
-		const shaped = shapeZenPayload(event?.payload, apiByModelId);
+		const shaped = shapeZenPayload(event?.payload, apiByModelId, zenEnvInfo());
 		const key = sessionIdFor(ctx);
 		if (shaped) {
 			inFlightShaping.set(key, shaped);
@@ -1267,12 +1302,18 @@ export default async function (pi: ExtensionAPI) {
 	pi.on("message_end", (event, ctx) => {
 		const msg = event.message;
 		if (msg.role !== "assistant") return;
+		// Capture the key before forgetting: sessionIdFor mints a new id once
+		// the cached one is dropped, and the shaping map is keyed by the old one.
+		const key = sessionIdFor(ctx);
+		if (msg.stopReason === "error" && msg.provider === PROVIDER_ID && shouldForgetZenSession(msg.errorMessage)) {
+			forgetSessionId(ctx);
+		}
 		// Restore concealed tool names: a caller tool that collided with a
 		// fingerprint name traveled as `read_client`; the model's call must reach
 		// pi under the caller's original name or the turn dies on an unknown
 		// tool. Only active when this session's last request actually concealed
 		// something — restoreToolName is the identity otherwise.
-		const shaping = inFlightShaping.get(sessionIdFor(ctx));
+		const shaping = inFlightShaping.get(key);
 		let restored = msg;
 		if (shaping && Array.isArray(msg.content)) {
 			const content = msg.content.map((item) => {

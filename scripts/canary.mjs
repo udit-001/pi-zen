@@ -18,7 +18,7 @@
  * (Authorization: Bearer public). One request per candidate, three candidates
  * max, run daily — negligible against the anonymous rate limit.
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
 	canaryVerdict,
@@ -26,7 +26,23 @@ import {
 	opencodeUserAgent,
 	shapeZenPayload,
 	validOpencodeVersion,
+	ZEN_SESSION_COUNTER,
 } from "../shared.ts";
+import { zenTlsFetch } from "../transport.ts";
+
+/**
+ * The runner's real environment, gathered once. The v2.2.4 gate validates an
+ * env block in the system message (see shared.ts) and expects legitimate
+ * values — the CI checkout's real paths pass naturally.
+ */
+const ZEN_ENV = (() => {
+	const workingDirectory = process.cwd();
+	let isGitRepo = false;
+	try {
+		isGitRepo = existsSync(`${workingDirectory}/.git`);
+	} catch {}
+	return { workingDirectory, workspaceRoot: workingDirectory, isGitRepo, platform: process.platform };
+})();
 
 /**
  * One live probe against the free tier, shaped exactly like a tool-less pi
@@ -60,15 +76,15 @@ async function main() {
 			stream: true,
 			messages: [{ role: "user", content: "Say OK." }],
 		};
-		shapeZenPayload(payload, apiByModelId);
+		shapeZenPayload(payload, apiByModelId, ZEN_ENV);
 
 		const now = Date.now();
 		// v2 identity headers (mirrors index.ts): the session value under four
 		// names; no x-opencode-request — v2 rejects the v1 header with 403.
-		const session = opencodeId("ses", now, 0, new Uint8Array(14).fill(7));
+		const session = opencodeId("ses", now, ZEN_SESSION_COUNTER, new Uint8Array(14).fill(7));
 		let status;
 		try {
-			const res = await fetch("https://opencode.ai/inference/v1/chat/completions", {
+			const res = await zenTlsFetch("https://opencode.ai/inference/v1/chat/completions", {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",

@@ -10,7 +10,7 @@
  */
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import { opencodeId } from "../shared.ts";
+import { opencodeId, ZEN_SESSION_COUNTER } from "../shared.ts";
 
 /** The `ses_`/`msg_` shape OpenCode's server validates. */
 const ID_SHAPE = /^(ses|msg)_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
@@ -38,6 +38,15 @@ test("ses encodes ~current, msg encodes current: their time fields are bitwise c
 	for (let i = 0; i < 6; i++) {
 		assert.equal(sesBytes[i], 0xff - msgBytes[i]!, `time byte ${i} not complemented`);
 	}
+});
+
+test("session counter is 1, not 0 (upstream 429s counter 0)", () => {
+	assert.equal(ZEN_SESSION_COUNTER, 1);
+	const ts = Date.now();
+	const rand = new Uint8Array(14).fill(4);
+	const zero = opencodeId("ses", ts, 0, rand);
+	const one = opencodeId("ses", ts, 1, rand);
+	assert.notEqual(zero, one);
 });
 
 test("the time field tracks the mint timestamp (a hash-derived field would be constant)", () => {

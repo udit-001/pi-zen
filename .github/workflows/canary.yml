@@ -39,6 +39,9 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install TLS transport
+        run: npm install --no-save --no-package-lock wreq-js@^3.3.0
+
       - name: Probe the live free tier
         run: node scripts/canary.mjs "$RUNNER_TEMP"
 

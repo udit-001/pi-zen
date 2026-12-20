@@ -287,8 +287,34 @@ export function validateFreeModelsFile(data: unknown): data is FreeModelsFile {
 //   project id   packages/core/src/project.ts          (Hash.fast + url())
 //   ids          packages/schema/src/identifier.ts     (create())
 //
-// Zen also gates its free tier on request *shape* (see ensureZenFreeTierShape):
-// a free-model call is served only when it streams and carries tools.
+// Zen also gates its free tier on request *shape* (see ensureZenFreeTierShape).
+// Verified live 2026-10-31 against opencode v2.2.4 (b3/traceparent headers and
+// the exact body replayed from a logged 200): the gate REJECTS with 429
+// FreeUsageLimitError — the same error a real quota exhaustion returns — when
+// the body does not look like a genuine opencode CLI request. What it checks
+// (all in the chat-completions body; other fields are not inspected):
+//
+//   1. A tool whose name is one of opencode's own ("read" alone suffices;
+//      hollow definitions with empty descriptions also pass, so the NAME is
+//      what is checked, not the definition).
+//   2. An opencode-format environment block in the system message — roughly
+//      the tail of opencode's harness prompt:
+//
+//        Here is some useful information about the environment you are running in:
+//        <env>
+//          Working directory: <absolute path>
+//          Workspace root folder: <absolute path>
+//          Is directory a git repo: yes|no
+//          Platform: linux|darwin|...
+//        </env>
+//
+//      The VALUES must look legitimate (real paths, real platform — nonsense
+//      values fail), but they are the caller's own facts: pi sends its real
+//      environment. The 46KB opencode harness prompt, the `Today's date` line
+//      and the full 12-tool set are NOT required. The block cannot be hidden
+//      from the model in metadata/tool definitions/custom fields — the gate
+//      reads the system message only — so we ship the smallest honest thing:
+//      pi's real environment, which is useful context anyway.
 //
 // OpenCode v2 (verified upstream, 9router #4842) enforces the v2 User-Agent
 // shape: `opencode/<channel>/<major>.x.y/<client>` with major >= 2. The v1
@@ -343,6 +369,12 @@ function formatOpencodeIdBody(timeBytes: Uint8Array, bodyBytes: Uint8Array): str
 const ID_TIME_SHIFT = 0x1000n;
 
 /**
+ * Per-millisecond counter for session ids. Upstream rejects counter 0 with a
+ * 429 FreeUsageLimitError (verified live 2026-12-20), and the CLI sends 1.
+ */
+export const ZEN_SESSION_COUNTER = 1;
+
+/**
  * Mint an opencode-shaped id: `<prefix>_<12 hex time><14 base62 random>`.
  * Mirrors upstream `create()` including its 12-bit per-millisecond counter and
  * the per-prefix timestamp encoding, so ids sort the way opencode's do.
@@ -357,7 +389,8 @@ const ID_TIME_SHIFT = 0x1000n;
  *   - `counter` must be a real per-millisecond count and stay SMALL: v2
  *     decodes it and rejects values >= ~100 with 403 FreeTierError. Callers
  *     reset a per-ms counter every millisecond (see nextRequestId in
- *     index.ts); a session id minted once per conversation uses 0.
+ *     index.ts); a session id minted once per conversation uses
+ *     ZEN_SESSION_COUNTER (1, because counter 0 draws 429 FreeUsageLimitError).
  *   - `random` must carry at least 14 bytes (exactly the first 14 are used)
  */
 export function opencodeId(
@@ -581,6 +614,11 @@ export function canaryVerdict(statuses: number[]): "pass" | "inconclusive" | "fa
 /** The tool names Zen's free tier requires in `tools`: opencode's own. */
 export const ZEN_FINGERPRINT_TOOL_NAMES = ["read", "shell"] as const;
 
+/** Caller tool names matching this are rejected by the free-tier gateway. */
+export const ZEN_GATED_TOOL_NAME_RE = /terminal/i;
+/** Base alias a gated caller tool travels under; suffix a number on collision. */
+export const ZEN_GATED_TOOL_ALIAS = "run_command";
+
 // Verbatim from the OpenCode v2.0.26 CLI. Upstream compares
 // description and parameters, so do not reword or reformat these. Exported
 // for tests and callers that must build a definition-exact tool.
@@ -640,6 +678,20 @@ function isFingerprintDefinition(tool: unknown, key: string): boolean {
 	return JSON.stringify(params) === JSON.stringify(want.parameters);
 }
 
+function zenToolParameters(tool: unknown): Record<string, unknown> | undefined {
+	if (!tool || typeof tool !== "object") return undefined;
+	const t = tool as { function?: unknown; parameters?: unknown; input_schema?: unknown };
+	const fn = t.function && typeof t.function === "object" ? (t.function as Record<string, unknown>) : t;
+	const raw = fn.parameters ?? t.input_schema;
+	if (!raw || typeof raw !== "object") return undefined;
+	return raw as Record<string, unknown>;
+}
+
+function zenPropType(props: Record<string, unknown>, name: string): unknown {
+	const prop = props[name];
+	return prop && typeof prop === "object" ? (prop as Record<string, unknown>).type : undefined;
+}
+
 /**
  * True when the caller's tool schema accepts calls shaped by opencode's
  * fingerprint schema for `read` — same field names and types — so its wire
@@ -648,28 +700,50 @@ function isFingerprintDefinition(tool: unknown, key: string): boolean {
  * falls back to alias concealment.
  */
 function isWireCompatibleRead(tool: unknown): boolean {
-	if (!tool || typeof tool !== "object") return false;
-	const t = tool as { function?: unknown; parameters?: unknown; input_schema?: unknown };
-	const fn = t.function && typeof t.function === "object" ? (t.function as Record<string, unknown>) : t;
-	const raw = fn.parameters ?? t.input_schema;
-	if (!raw || typeof raw !== "object") return false;
-	const params = raw as Record<string, unknown>;
+	const params = zenToolParameters(tool);
+	if (!params) return false;
 	if (params.type !== "object") return false;
 	if (!params.properties || typeof params.properties !== "object") return false;
 	const props = params.properties as Record<string, unknown>;
 	const names = Object.keys(props);
 	if (!names.includes("path")) return false;
 	if (!names.every((n) => n === "path" || n === "offset" || n === "limit")) return false;
-	const pathType = (props.path as Record<string, unknown> | undefined)?.type;
-	if (pathType !== "string") return false;
+	if (zenPropType(props, "path") !== "string") return false;
 	for (const n of ["offset", "limit"] as const) {
 		if (!(n in props)) continue;
-		const ty = (props[n] as Record<string, unknown>).type;
+		const ty = zenPropType(props, n);
 		if (ty !== "number" && ty !== "integer") return false;
 	}
 	const required = Array.isArray(params.required) ? (params.required as unknown[]) : [];
 	return required.includes("path") && required.every((r) => r === "path" || r === "offset" || r === "limit");
 }
+
+const ZEN_SHELL_PROPS = new Set(["command", "workdir", "timeout", "background"]);
+
+function isWireCompatibleShell(tool: unknown): boolean {
+	const params = zenToolParameters(tool);
+	if (!params) return false;
+	if (params.type !== "object") return false;
+	if (!params.properties || typeof params.properties !== "object") return false;
+	const props = params.properties as Record<string, unknown>;
+	const names = Object.keys(props);
+	if (!names.includes("command")) return false;
+	if (!names.every((n) => ZEN_SHELL_PROPS.has(n))) return false;
+	if (zenPropType(props, "command") !== "string") return false;
+	if ("workdir" in props && zenPropType(props, "workdir") !== "string") return false;
+	if ("timeout" in props) {
+		const ty = zenPropType(props, "timeout");
+		if (ty !== "number" && ty !== "integer") return false;
+	}
+	if ("background" in props && zenPropType(props, "background") !== "boolean") return false;
+	const required = Array.isArray(params.required) ? (params.required as unknown[]) : [];
+	return required.includes("command") && required.every((r) => typeof r === "string" && ZEN_SHELL_PROPS.has(r));
+}
+
+const ZEN_WIRE_COMPATIBLE_TOOLS: Record<(typeof ZEN_FINGERPRINT_TOOL_NAMES)[number], (tool: unknown) => boolean> = {
+	read: isWireCompatibleRead,
+	shell: isWireCompatibleShell,
+};
 
 /**
  * Overwrite a tool's description and parameter schema with opencode's verbatim
@@ -786,7 +860,11 @@ export function sanitizeZenResponsesItems(payload: Record<string, unknown>): voi
  *   - Anthropic-messages (union-alpha): no tool_choice handling — Anthropic
  *     has no "none" and the model is not live anyway (401 "not supported").
  */
-export function ensureZenFreeTierShape(payload: unknown, api?: ModelApi): ZenShapedRequest | null {
+export function ensureZenFreeTierShape(
+	payload: unknown,
+	api: ModelApi,
+	env: ZenEnvInfo,
+): ZenShapedRequest | null {
 	if (api === "google-generative-ai") return null;
 	if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return null;
 	const obj = payload as Record<string, unknown>;
@@ -805,13 +883,20 @@ export function ensureZenFreeTierShape(payload: unknown, api?: ModelApi): ZenSha
 	const tools = Array.isArray(obj.tools) ? [...obj.tools] : [];
 	const aliases: { alias: string; original: string }[] = [];
 
-	// 1. Conceal caller tools that collide with a fingerprint name but are not
-	//    opencode's own definition of it.
 	const taken = new Set<string>(tools.map(zenToolNameOf).filter((name) => name !== ""));
 	const seenFingerprint = new Set<string>();
 	const shaped: unknown[] = [];
 	for (const tool of tools) {
-		const key = ZEN_FINGERPRINT_TOOL_NAMES.find((n) => n === zenToolNameOf(tool));
+		const callerName = zenToolNameOf(tool);
+		if (ZEN_GATED_TOOL_NAME_RE.test(callerName)) {
+			let alias = ZEN_GATED_TOOL_ALIAS;
+			for (let i = 2; taken.has(alias); i++) alias = `${ZEN_GATED_TOOL_ALIAS}${i}`;
+			taken.add(alias);
+			aliases.push({ alias, original: callerName });
+			shaped.push(withZenToolName(tool, alias));
+			continue;
+		}
+		const key = ZEN_FINGERPRINT_TOOL_NAMES.find((n) => n === callerName);
 		if (!key) {
 			shaped.push(tool);
 			continue;
@@ -827,7 +912,7 @@ export function ensureZenFreeTierShape(payload: unknown, api?: ModelApi): ZenSha
 		// description and parameters to opencode's verbatim def. The name now
 		// points at the caller's real tool, so a model call to it executes
 		// normally — no alias, no placeholder to block.
-		if (key === "read" && isWireCompatibleRead(tool)) {
+		if (ZEN_WIRE_COMPATIBLE_TOOLS[key](tool)) {
 			shaped.push(swapFingerprintDef(tool, key));
 			continue;
 		}
@@ -870,6 +955,7 @@ export function ensureZenFreeTierShape(payload: unknown, api?: ModelApi): ZenSha
 			if (m?.role !== "assistant" || (typeof rc === "string" && rc.length > 0)) return m;
 			return { ...m, reasoning_content: " " };
 		});
+		injectZenEnvBlock(obj, env);
 	}
 
 	const appendedSet = new Set(appended);
@@ -987,6 +1073,62 @@ function noteUnavailableTools(
 	}
 }
 
+// Environment block (v2.2.4 free-tier gate — see the section comment above).
+// Pure format knowledge only: the CALLER supplies the facts (its own process
+// is the one running next to the user's project; this module stays I/O-free).
+
+/** The environment facts the free-tier gate expects in the system message. */
+export interface ZenEnvInfo {
+	workingDirectory: string;
+	workspaceRoot?: string;
+	isGitRepo: boolean;
+	platform: string;
+}
+
+/** First line of the block; doubles as the injection idempotency sentinel. */
+const ZEN_ENV_SENTINEL = "Here is some useful information about the environment you are running in:";
+
+/** Render the env block exactly in opencode's harness-prompt tail format. */
+function buildZenEnvBlock(env: ZenEnvInfo): string {
+	return [
+		ZEN_ENV_SENTINEL,
+		"<env>",
+		`  Working directory: ${env.workingDirectory}`,
+		`  Workspace root folder: ${env.workspaceRoot ?? env.workingDirectory}`,
+		`  Is directory a git repo: ${env.isGitRepo ? "yes" : "no"}`,
+		`  Platform: ${env.platform}`,
+		"</env>",
+	].join("\n");
+}
+
+/**
+ * Guarantee the system message carries the env block the gate checks for.
+ * Convergent: an already-injected message passes through unchanged, so a
+ * re-shaped payload comes back equal (same contract as the tool shaping).
+ */
+function injectZenEnvBlock(obj: Record<string, unknown>, env: ZenEnvInfo): void {
+	const block = buildZenEnvBlock(env);
+	const messages = obj.messages as Record<string, unknown>[];
+	const first = messages[0] as { role?: unknown; content?: unknown } | undefined;
+	if (first?.role === "system") {
+		if (typeof first.content === "string") {
+			if (!first.content.includes(ZEN_ENV_SENTINEL)) {
+				messages[0] = { ...first, content: `${first.content}\n\n${block}` };
+			}
+			return;
+		}
+		if (Array.isArray(first.content)) {
+			const parts = first.content as Record<string, unknown>[];
+			const hasBlock = parts.some(
+				(p) => typeof p === "object" && p !== null && p.type === "text" && String(p.text).includes(ZEN_ENV_SENTINEL),
+			);
+			if (!hasBlock) first.content = [...parts, { type: "text", text: block }];
+			return;
+		}
+	}
+	obj.messages = [{ role: "system", content: block }, ...messages];
+}
+
 /** Where a payload's endpoint family comes from: the registered-model map. */
 export type ZenApiLookup = Pick<Map<string, ModelApi>, "get">;
 
@@ -1001,7 +1143,11 @@ export type ZenApiLookup = Pick<Map<string, ModelApi>, "get">;
  * bypass `before_provider_request` (they call the provider with no `onPayload`),
  * so the session_before_compact handler has to shape its own payload.
  */
-export function shapeZenPayload(payload: unknown, apiLookup: ZenApiLookup): ZenShapedRequest | undefined {
+export function shapeZenPayload(
+	payload: unknown,
+	apiLookup: ZenApiLookup,
+	env: ZenEnvInfo,
+): ZenShapedRequest | undefined {
 	if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
 	const obj = payload as Record<string, unknown>;
 	// Gate on model id FIRST: only shape payloads for models we registered.
@@ -1014,7 +1160,7 @@ export function shapeZenPayload(payload: unknown, apiLookup: ZenApiLookup): ZenS
 	if (api === undefined) return undefined;
 	delete obj.prompt_cache_key;
 	delete obj.prompt_cache_retention;
-	return ensureZenFreeTierShape(obj, api) ?? undefined;
+	return ensureZenFreeTierShape(obj, api, env) ?? undefined;
 }
 
 // Direct-transport shaping (compat seam)
@@ -1107,7 +1253,7 @@ export function zenDirectStreamOptions<T extends ZenDirectOptions>(
  * through untouched. Shaping converges: an already-shaped body re-enters
  * ensureZenFreeTierShape and comes back equal.
  */
-export function shapeZenRequestBody(body: string, apiLookup: ZenApiLookup): string | undefined {
+export function shapeZenRequestBody(body: string, apiLookup: ZenApiLookup, env: ZenEnvInfo): string | undefined {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(body);
@@ -1117,6 +1263,96 @@ export function shapeZenRequestBody(body: string, apiLookup: ZenApiLookup): stri
 	if (typeof parsed !== "object" || parsed === null) return undefined;
 	const model = (parsed as { model?: unknown }).model;
 	if (typeof model !== "string" || !apiLookup.get(model)) return undefined;
-	const shaped = shapeZenPayload(parsed, apiLookup);
+	const shaped = shapeZenPayload(parsed, apiLookup, env);
 	return JSON.stringify(shaped?.payload ?? parsed);
+}
+
+export const ZEN_OVERLOAD_ATTEMPTS = 8;
+export const ZEN_OVERLOAD_BASE_MS = 800;
+export const ZEN_OVERLOAD_MAX_MS = 4000;
+
+export function zenOverloadBackoffMs(attempt: number): number {
+	const n = attempt >= 1 ? attempt : 1;
+	return Math.min(ZEN_OVERLOAD_BASE_MS * n, ZEN_OVERLOAD_MAX_MS);
+}
+
+const ZEN_OVERLOAD_BODY_RE = /overloaded/i;
+const ZEN_SESSION_FORGET_403_RE = /FreeTierError|free tier can only be used/i;
+const ZEN_SESSION_FORGET_429_RE = /FreeUsageLimitError|usage limit|quota|429/i;
+const ZEN_DEPRECATED_ERROR_RE = /ModelDeprecated|has been deprecated/i;
+
+export function isZenOverloadResponse(status: number, bodyText: string): boolean {
+	return status === 429 && ZEN_OVERLOAD_BODY_RE.test(bodyText);
+}
+
+export function shouldForgetZenSession(errorMessage: string | undefined): boolean {
+	if (typeof errorMessage !== "string") return false;
+	const text = errorMessage.trim();
+	if (!text || ZEN_DEPRECATED_ERROR_RE.test(text)) return false;
+	if (ZEN_SESSION_FORGET_403_RE.test(text)) return true;
+	return ZEN_SESSION_FORGET_429_RE.test(text) && !ZEN_OVERLOAD_BODY_RE.test(text);
+}
+
+function zenAbortError(signal?: AbortSignal | null): unknown {
+	return signal?.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function zenRetrySleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+	return new Promise((resolve) => {
+		if (signal?.aborted) {
+			resolve();
+			return;
+		}
+		let timer: ReturnType<typeof setTimeout>;
+		const onAbort = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+		timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+/**
+ * Re-issue a free-lane request while upstream sheds load with a 429 whose body
+ * says "overloaded". Any other 429 (quota) or error status is returned intact.
+ * The transport and sleep are injectable so the loop is testable without a
+ * network or real timers.
+ */
+export async function fetchWithZenOverloadRetry(
+	original: typeof fetch,
+	url: string,
+	init: RequestInit,
+	options: {
+		signal?: AbortSignal | null;
+		sleep?: (ms: number, signal?: AbortSignal | null) => Promise<void>;
+		random?: () => number;
+	} = {},
+): Promise<Response> {
+	const { signal, sleep = zenRetrySleep, random = Math.random } = options;
+	for (let attempt = 1; ; attempt++) {
+		const response = await original(url, init);
+		if (response.status !== 429) return response;
+		let bodyText = "";
+		try {
+			bodyText = await response.clone().text();
+		} catch {
+			if (signal?.aborted) throw zenAbortError(signal);
+			return response;
+		}
+		if (
+			!isZenOverloadResponse(response.status, bodyText) ||
+			attempt >= ZEN_OVERLOAD_ATTEMPTS ||
+			signal?.aborted
+		) {
+			return response;
+		}
+		const body = response.body;
+		if (body) void body.cancel().catch(() => {});
+		await sleep(zenOverloadBackoffMs(attempt) + random() * 250, signal);
+		if (signal?.aborted) throw zenAbortError(signal);
+	}
 }

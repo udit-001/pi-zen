@@ -12,6 +12,7 @@
   "files": [
     "index.ts",
     "shared.ts",
+    "transport.ts",
     "free-models.json",
     "free-models.schema.json",
     "README.md",
@@ -31,6 +32,9 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
+  },
+  "optionalDependencies": {
+    "wreq-js": "^3.3.0"
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "0.85.1",

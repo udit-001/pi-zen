@@ -126,7 +126,7 @@ function zenBody(extra: Record<string, unknown> = {}): string {
 }
 
 test("shapeZenRequestBody shapes a pi-zen body: fingerprint tools in, cache fields out", () => {
-	const out = shapeZenRequestBody(zenBody({ prompt_cache_key: "ses_abc" }), apiLookup);
+	const out = shapeZenRequestBody(zenBody({ prompt_cache_key: "ses_abc" }), apiLookup, TEST_ENV);
 	assert.ok(out, "pi-zen body must shape, not pass through");
 	const shaped = JSON.parse(out) as { tools?: unknown[]; prompt_cache_key?: unknown };
 	assert.ok(Array.isArray(shaped.tools) && shaped.tools.length > 0, "fingerprint tool defs appended");
@@ -134,13 +134,20 @@ test("shapeZenRequestBody shapes a pi-zen body: fingerprint tools in, cache fiel
 });
 
 test("shapeZenRequestBody passes foreign and malformed bodies through", () => {
-	assert.equal(shapeZenRequestBody(JSON.stringify({ model: "gpt-9", messages: [] }), apiLookup), undefined);
-	assert.equal(shapeZenRequestBody("not json", apiLookup), undefined);
-	assert.equal(shapeZenRequestBody("42", apiLookup), undefined);
+	assert.equal(shapeZenRequestBody(JSON.stringify({ model: "gpt-9", messages: [] }), apiLookup, TEST_ENV), undefined);
+	assert.equal(shapeZenRequestBody("not json", apiLookup, TEST_ENV), undefined);
+	assert.equal(shapeZenRequestBody("42", apiLookup, TEST_ENV), undefined);
 });
 
 test("shapeZenRequestBody converges: an already-shaped body is returned unchanged", () => {
-	const once = shapeZenRequestBody(zenBody(), apiLookup);
+	const once = shapeZenRequestBody(zenBody(), apiLookup, TEST_ENV);
 	assert.ok(once);
-	assert.equal(shapeZenRequestBody(once, apiLookup), once); // idempotent re-entry
+	assert.equal(shapeZenRequestBody(once, apiLookup, TEST_ENV), once);
 });
+
+const TEST_ENV = {
+	workingDirectory: "/repo",
+	workspaceRoot: "/repo",
+	isGitRepo: true,
+	platform: "linux",
+};
