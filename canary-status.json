@@ -1,9 +1,7 @@
 {
-	"verdict": "fail",
-	"checkedAt": "2026-12-20T13:26:59.007Z",
+	"verdict": "pass",
+	"checkedAt": "2026-12-20T19:37:54.973Z",
 	"probed": [
-		"big-pickle",
-		"glm-5.3-flash-free",
-		"deepseek-v4.1-flash-free"
+		"big-pickle"
 	]
 }
