@@ -197,6 +197,9 @@ test("responses tool-less turn: flat fingerprint tools + store:false + tool_choi
 	assert.strictEqual(payload.tool_choice, "auto");
 	assert.strictEqual(typeof payload.instructions, "string");
 	assert.match(payload.instructions as string, /satisfy the API gateway/);
+	assert.match(payload.instructions as string, /Here is some useful information about the environment/);
+	assert.match(payload.instructions as string, /<env>/);
+	assert.match(payload.instructions as string, /Working directory: \/repo/);
 	assert.strictEqual(result!.shouldBlock("read"), true);
 	assert.strictEqual(result!.shouldBlock("shell"), true);
 });
@@ -408,13 +411,78 @@ test("chat shaping creates a system message when the caller has none", () => {
 	assert.ok(String(first.content).includes("<env>"));
 });
 
-test("non-chat families are not given the env block (gate checks the chat lane only)", () => {
-	const responses: JsonObj = { model: "muse-spark", input: [], stream: true };
+test("env block is injected in each family's system-prompt field", () => {
+	const responses: JsonObj = {
+		model: "muse-ember-1.1-free",
+		instructions: "You are pi.",
+		input: [],
+		stream: true,
+	};
 	ensureZenFreeTierShape(responses, "openai-responses", TEST_ENV);
-	assert.ok(!JSON.stringify(responses).includes("<env>"));
-	const anthropic: JsonObj = { model: "union-alpha", messages: [], stream: true };
+	const instructions = responses.instructions as string;
+	assert.ok(instructions.startsWith("You are pi."), "caller instructions stay first");
+	assert.ok(instructions.includes("Here is some useful information about the environment"));
+	assert.ok(instructions.includes("<env>"));
+	assert.ok(instructions.includes("Working directory: /repo"));
+	assert.strictEqual("system" in responses, false);
+
+	const anthropic: JsonObj = {
+		model: "union-alpha",
+		system: "You are pi.",
+		messages: [],
+		stream: true,
+	};
 	ensureZenFreeTierShape(anthropic, "anthropic-messages", TEST_ENV);
-	assert.ok(!JSON.stringify(anthropic).includes("<env>"));
+	const system = anthropic.system as string;
+	assert.ok(system.startsWith("You are pi."), "caller system stays first");
+	assert.ok(system.includes("Here is some useful information about the environment"));
+	assert.ok(system.includes("<env>"));
+});
+
+test("array-part system prompts carry both the placeholder note and the env block", () => {
+	const anthropic: JsonObj = {
+		model: "union-alpha",
+		system: [{ type: "text", text: "You are pi." }],
+		messages: [],
+		stream: true,
+	};
+	ensureZenFreeTierShape(anthropic, "anthropic-messages", TEST_ENV);
+	const anthropicText = (anthropic.system as JsonObj[]).map((p) => String(p.text)).join("\n");
+	assert.ok(anthropicText.startsWith("You are pi."), "caller part stays first");
+	assert.match(anthropicText, /satisfy the API gateway/);
+	assert.match(anthropicText, /Here is some useful information about the environment/);
+	assert.match(anthropicText, /Working directory: \/repo/);
+
+	const chat: JsonObj = {
+		model: "big-pickle",
+		messages: [
+			{ role: "system", content: [{ type: "text", text: "You are pi." }] },
+			{ role: "user", content: "hi" },
+		],
+		stream: true,
+	};
+	ensureZenFreeTierShape(chat, "openai-completions", TEST_ENV);
+	const chatText = ((chat.messages as JsonObj[])[0]!.content as JsonObj[])
+		.map((p) => String(p.text))
+		.join("\n");
+	assert.ok(chatText.startsWith("You are pi."), "caller part stays first");
+	assert.match(chatText, /satisfy the API gateway/);
+	assert.match(chatText, /Here is some useful information about the environment/);
+	assert.match(chatText, /Working directory: \/repo/);
+});
+
+test("env-block injection converges on responses and anthropic prompts", () => {
+	const responses: JsonObj = { model: "muse-ember-1.1-free", instructions: "You are pi.", input: [], stream: true };
+	ensureZenFreeTierShape(responses, "openai-responses", TEST_ENV);
+	const once = responses.instructions;
+	ensureZenFreeTierShape(responses, "openai-responses", TEST_ENV);
+	assert.strictEqual(responses.instructions, once);
+
+	const anthropic: JsonObj = { model: "union-alpha", system: "You are pi.", messages: [], stream: true };
+	ensureZenFreeTierShape(anthropic, "anthropic-messages", TEST_ENV);
+	const systemOnce = anthropic.system;
+	ensureZenFreeTierShape(anthropic, "anthropic-messages", TEST_ENV);
+	assert.strictEqual(anthropic.system, systemOnce);
 });
 
 test("shapeZenPayload: non-object payloads return undefined untouched", () => {

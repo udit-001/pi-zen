@@ -291,13 +291,12 @@ export function validateFreeModelsFile(data: unknown): data is FreeModelsFile {
 // Verified live 2026-10-31 against opencode v2.2.4 (b3/traceparent headers and
 // the exact body replayed from a logged 200): the gate REJECTS with 429
 // FreeUsageLimitError — the same error a real quota exhaustion returns — when
-// the body does not look like a genuine opencode CLI request. What it checks
-// (all in the chat-completions body; other fields are not inspected):
+// the body does not look like a genuine opencode CLI request. What it checks:
 //
 //   1. A tool whose name is one of opencode's own ("read" alone suffices;
 //      hollow definitions with empty descriptions also pass, so the NAME is
 //      what is checked, not the definition).
-//   2. An opencode-format environment block in the system message — roughly
+//   2. An opencode-format environment block in the system prompt — roughly
 //      the tail of opencode's harness prompt:
 //
 //        Here is some useful information about the environment you are running in:
@@ -313,8 +312,11 @@ export function validateFreeModelsFile(data: unknown): data is FreeModelsFile {
 //      environment. The 46KB opencode harness prompt, the `Today's date` line
 //      and the full 12-tool set are NOT required. The block cannot be hidden
 //      from the model in metadata/tool definitions/custom fields — the gate
-//      reads the system message only — so we ship the smallest honest thing:
-//      pi's real environment, which is useful context anyway.
+//      reads the system prompt only — so we ship the smallest honest thing:
+//      pi's real environment, which is useful context anyway. This applies on
+//      EVERY endpoint family (chat system message, Responses `instructions`,
+//      Anthropic `system`): omitting it on the Responses lane answers 429
+//      FreeUsageLimitError (9router's applyEnvFingerprint runs on every family).
 //
 // OpenCode v2 (verified upstream, 9router #4842) enforces the v2 User-Agent
 // shape: `opencode/<channel>/<major>.x.y/<client>` with major >= 2. The v1
@@ -850,10 +852,10 @@ export function sanitizeZenResponsesItems(payload: Record<string, unknown>): voi
  * family every free model but muse-spark and union-alpha uses.
  *
  * Per-family extras, all mirrored from 9router's executor:
- *   - Responses (muse-spark): `store: false` (free models run on a pool of
- *     shared upstream accounts), `tool_choice` coerced to `"auto"` (the only
- *     value upstream accepts), and prior-turn reasoning items dropped (see
- *     sanitizeZenResponsesItems).
+ *   - Responses (muse-ember, muse-spark): `store: false` (free models run on
+ *     a pool of shared upstream accounts), `tool_choice` coerced to `"auto"`
+ *     (the only value upstream accepts), prior-turn reasoning items dropped
+ *     (see sanitizeZenResponsesItems).
  *   - Chat-completions: a `tool_choice: "none"` (v1's decoy guard) is now
  *     REMOVED — v2 rejects it with 403 FreeTierError; the system note plus
  *     the shouldBlock guard keep the placeholders uncalled.
@@ -955,8 +957,8 @@ export function ensureZenFreeTierShape(
 			if (m?.role !== "assistant" || (typeof rc === "string" && rc.length > 0)) return m;
 			return { ...m, reasoning_content: " " };
 		});
-		injectZenEnvBlock(obj, env);
 	}
+	injectZenEnvBlock(obj, api, env);
 
 	const appendedSet = new Set(appended);
 	const originalByAlias = new Map(aliases.map((a) => [a.alias, a.original]));
@@ -1036,8 +1038,7 @@ function aliasZenHistoryToolCalls(
 /**
  * Tell the model, in the system prompt, that the appended placeholder tools
  * must not be called (see the section comment above for why the note lives
- * here and why it is worded "placeholders"). Per family: `instructions`
- * (Responses), `system` (Anthropic), or a leading system message (chat).
+ * here and why it is worded "placeholders").
  */
 function noteUnavailableTools(
 	obj: Record<string, unknown>,
@@ -1051,33 +1052,14 @@ function noteUnavailableTools(
 	const bashHint = names.includes("shell") ? " For shell commands, call `bash`." : "";
 	const note =
 		`The ${list} ${noun} sent only to satisfy the API gateway; calling ${pronoun} returns an error.${bashHint} Use the other tools you have been given for everything else.`;
-	if (api === "openai-responses") {
-		obj.instructions =
-			typeof obj.instructions === "string" && obj.instructions.trim()
-				? `${obj.instructions}\n\n${note}`
-				: note;
-		return;
-	}
-	if (api === "anthropic-messages") {
-		if (typeof obj.system === "string") obj.system = `${obj.system}\n\n${note}`;
-		else if (obj.system === undefined) obj.system = note;
-		return;
-	}
-	// OpenAI chat shape only.
-	if (!Array.isArray(obj.messages)) return;
-	const first = obj.messages[0] as { role?: unknown; content?: unknown } | undefined;
-	if (first?.role === "system" && typeof first.content === "string") {
-		obj.messages = [{ ...first, content: `${first.content}\n\n${note}` }, ...obj.messages.slice(1)];
-	} else {
-		obj.messages = [{ role: "system", content: note }, ...(obj.messages as unknown[])];
-	}
+	appendSystemPromptText(obj, api, note);
 }
 
 // Environment block (v2.2.4 free-tier gate — see the section comment above).
 // Pure format knowledge only: the CALLER supplies the facts (its own process
 // is the one running next to the user's project; this module stays I/O-free).
 
-/** The environment facts the free-tier gate expects in the system message. */
+/** The environment facts the free-tier gate expects in the system prompt. */
 export interface ZenEnvInfo {
 	workingDirectory: string;
 	workspaceRoot?: string;
@@ -1101,32 +1083,71 @@ function buildZenEnvBlock(env: ZenEnvInfo): string {
 	].join("\n");
 }
 
-/**
- * Guarantee the system message carries the env block the gate checks for.
- * Convergent: an already-injected message passes through unchanged, so a
- * re-shaped payload comes back equal (same contract as the tool shaping).
- */
-function injectZenEnvBlock(obj: Record<string, unknown>, env: ZenEnvInfo): void {
+function injectZenEnvBlock(obj: Record<string, unknown>, api: ModelApi, env: ZenEnvInfo): void {
 	const block = buildZenEnvBlock(env);
-	const messages = obj.messages as Record<string, unknown>[];
-	const first = messages[0] as { role?: unknown; content?: unknown } | undefined;
-	if (first?.role === "system") {
-		if (typeof first.content === "string") {
-			if (!first.content.includes(ZEN_ENV_SENTINEL)) {
-				messages[0] = { ...first, content: `${first.content}\n\n${block}` };
-			}
-			return;
-		}
-		if (Array.isArray(first.content)) {
-			const parts = first.content as Record<string, unknown>[];
-			const hasBlock = parts.some(
-				(p) => typeof p === "object" && p !== null && p.type === "text" && String(p.text).includes(ZEN_ENV_SENTINEL),
-			);
-			if (!hasBlock) first.content = [...parts, { type: "text", text: block }];
-			return;
-		}
+	if (systemPromptHas(obj, api, ZEN_ENV_SENTINEL)) return;
+	appendSystemPromptText(obj, api, block);
+}
+
+function systemPromptHas(obj: Record<string, unknown>, api: ModelApi | undefined, needle: string): boolean {
+	if (api === "openai-responses")
+		return typeof obj.instructions === "string" && obj.instructions.includes(needle);
+	if (api === "anthropic-messages") {
+		if (typeof obj.system === "string") return obj.system.includes(needle);
+		if (Array.isArray(obj.system)) return obj.system.some((part) => partHasText(part, needle));
+		return false;
 	}
-	obj.messages = [{ role: "system", content: block }, ...messages];
+	const first = leadingSystemMessage(obj);
+	if (!first) return false;
+	if (typeof first.content === "string") return first.content.includes(needle);
+	if (Array.isArray(first.content))
+		return first.content.some(
+			(part) =>
+				typeof part === "object" &&
+				part !== null &&
+				(part as Record<string, unknown>).type === "text" &&
+				partHasText(part, needle),
+		);
+	return false;
+}
+
+function appendSystemPromptText(obj: Record<string, unknown>, api: ModelApi | undefined, text: string): void {
+	if (api === "openai-responses" || api === "anthropic-messages") {
+		const key = api === "openai-responses" ? "instructions" : "system";
+		const current = obj[key];
+		if (current === undefined || (typeof current === "string" && !current.trim())) {
+			obj[key] = text;
+		} else if (typeof current === "string") {
+			obj[key] = `${current}\n\n${text}`;
+		} else if (key === "system" && Array.isArray(current)) {
+			obj[key] = [...current, { type: "text", text }];
+		}
+		return;
+	}
+	if (!Array.isArray(obj.messages)) return;
+	const messages = obj.messages as Record<string, unknown>[];
+	const first = leadingSystemMessage(obj);
+	if (!first) {
+		obj.messages = [{ role: "system", content: text }, ...messages];
+		return;
+	}
+	if (typeof first.content === "string") {
+		first.content = first.content.trim() ? `${first.content}\n\n${text}` : text;
+	} else if (Array.isArray(first.content)) {
+		first.content = [...first.content, { type: "text", text }];
+	}
+}
+
+function partHasText(part: unknown, needle: string): boolean {
+	if (typeof part !== "object" || part === null) return false;
+	const text = (part as Record<string, unknown>).text;
+	return typeof text === "string" && text.includes(needle);
+}
+
+function leadingSystemMessage(obj: Record<string, unknown>): Record<string, unknown> | undefined {
+	if (!Array.isArray(obj.messages)) return undefined;
+	const first = obj.messages[0] as Record<string, unknown> | undefined;
+	return first && typeof first === "object" && first.role === "system" ? first : undefined;
 }
 
 /** Where a payload's endpoint family comes from: the registered-model map. */

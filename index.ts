@@ -852,16 +852,13 @@ function knownModelsSync(): ZenModelConfig[] {
  * set (in-memory, else the disk snapshot, else the bundled snapshot),
  * else an empty list.
  */
-async function resolveOrRecover(): Promise<ZenModelConfig[]> {
+async function resolveOrRecover(): Promise<{ models: ZenModelConfig[]; error: string | null }> {
 	try {
-		return await resolveModels();
+		return { models: await resolveModels(), error: null };
 	} catch (err) {
-		console.warn(
-			`${PROVIDER_ID}: resolution failed (${err instanceof Error ? err.message : String(err)}); using last-known-good`,
-		);
+		lastGood = knownModelsSync();
+		return { models: lastGood, error: err instanceof Error ? err.message : String(err) };
 	}
-	lastGood = knownModelsSync();
-	return lastGood;
 }
 
 /**
@@ -932,12 +929,12 @@ function registerProvider(pi: ExtensionAPI, models: ZenModelConfig[]): number {
 }
 
 /** Always register something: the resolved list, or the last-known-good. */
-async function refreshAndRegister(pi: ExtensionAPI): Promise<number> {
+async function refreshAndRegister(pi: ExtensionAPI): Promise<{ count: number; error: string | null }> {
 	// Health first, so the registration below gates on a verdict fetched this
 	// cycle (not one cached from a previous session).
 	bridgeHealth = await fetchBridgeHealth();
-	const models = await resolveOrRecover();
-	return registerProvider(pi, models);
+	const { models, error } = await resolveOrRecover();
+	return { count: registerProvider(pi, models), error };
 }
 
 /**
@@ -1189,9 +1186,9 @@ export default async function (pi: ExtensionAPI) {
 	// until its next tick (see applyFreeModelsIfChanged).
 	pi.on("session_start", async (_event, ctx) => {
 		const knownAt = freeModelsUpdatedAt;
-		const count = await refreshAndRegister(pi);
+		const { count, error } = await refreshAndRegister(pi);
 		if (freeModelsRevalidate) await freeModelsRevalidate;
-		applyFreeModelsIfChanged(pi, knownAt);
+		const recovered = applyFreeModelsIfChanged(pi, knownAt);
 
 		if (!ctx.hasUI) return;
 
@@ -1204,6 +1201,14 @@ export default async function (pi: ExtensionAPI) {
 			ctx.ui.notify(
 				"pi-zen: free models hidden. The free service is not accepting pi-zen right now; nothing on your side fixes it.\n" +
 					"Use another model for now (/model). They return on their own once pi-zen ships a fix.",
+				"warning",
+			);
+			return;
+		}
+
+		if (error && !recovered) {
+			ctx.ui.notify(
+				`${PROVIDER_ID}: live model list unavailable (${error}); serving ${count} cached model(s) — will refresh on its own when the network is back`,
 				"warning",
 			);
 			return;
